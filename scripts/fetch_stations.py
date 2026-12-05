@@ -11,7 +11,7 @@ API: https://www.data.go.kr/data/15076352/openapi.do (한국환경공단_전기�
   여기서는 상태를 "상태미확인"으로 기본값 채워두고, 페이지 방문 시 실시간 값으로 교체된다.
 
   하루 호출 한도(quota)가 전국 전체를 한 번에 받기엔 부족해서(과거 페이지 1000에서 429 발생),
-  체크포인트(_rawdata/_fetch_progress.json)에 진행 상황을 저장하고 다음 실행에 이어받는다.
+  체크포인트(_rawdata/_fetch_progress.json.gz, 필요한 필드만 gzip 압축)에 진행 상황을 저장하고 다음 실행에 이어받는다.
   끝까지 다 받으면 그때 stations.json을 교체하고 체크포인트를 지운다.
 
 사용법:
@@ -25,6 +25,7 @@ import re
 import sys
 import time
 import argparse
+import gzip
 from pathlib import Path
 import requests
 
@@ -43,7 +44,8 @@ INFO_URL = f"{BASE_URL}/getChargerInfo"
 SCRIPT_DIR = Path(__file__).parent
 OUT_DIR  = SCRIPT_DIR.parent / "_rawdata"
 OUT_FILE = OUT_DIR / "stations.json"
-PROGRESS_FILE = OUT_DIR / "_fetch_progress.json"
+PROGRESS_FILE = OUT_DIR / "_fetch_progress.json"      # 예전 형식(읽기만)
+PROGRESS_GZ = OUT_DIR / "_fetch_progress.json.gz"
 
 BATCH = 100
 DELAY = 0.5
@@ -96,22 +98,38 @@ def fetch_page(url: str, page: int, extra_params: dict = None):
     return None
 
 
+# build_stations()가 실제로 쓰는 필드만 체크포인트에 남긴다 (원본 그대로 저장하면 100MB를 넘어 git push가 거부됨)
+KEEP_KEYS = ("statId", "statNm", "chgerId", "chgerType", "output", "addr", "addrDetail", "lat", "lng", "useTime",
+             "busiNm", "bnm", "busiCall", "parkingFree", "limitYn", "limitDetail", "note", "year",
+             "floorNum", "floorType", "zcode", "zscode")
+
+
+def slim(items: list) -> list:
+    return [{k: it[k] for k in KEEP_KEYS if it.get(k) not in (None, "")} for it in items if it.get("delYn") != "Y"]
+
+
 def load_progress():
-    if PROGRESS_FILE.exists():
-        return json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+    if PROGRESS_GZ.exists():
+        with gzip.open(PROGRESS_GZ, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    if PROGRESS_FILE.exists():  # 예전 형식(압축 안 한 원본) → 다음 저장 때 .gz로 옮겨감
+        d = json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+        d["items"] = slim(d["items"])
+        return d
     return {"next_page": 1, "items": []}
 
 
 def save_progress(next_page: int, items: list):
-    PROGRESS_FILE.write_text(
-        json.dumps({"next_page": next_page, "items": items}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    with gzip.open(PROGRESS_GZ, "wt", encoding="utf-8", compresslevel=9) as f:
+        json.dump({"next_page": next_page, "items": slim(items)}, f, ensure_ascii=False, separators=(",", ":"))
+    if PROGRESS_FILE.exists():
+        PROGRESS_FILE.unlink()
 
 
 def clear_progress():
-    if PROGRESS_FILE.exists():
-        PROGRESS_FILE.unlink()
+    for f in (PROGRESS_FILE, PROGRESS_GZ):
+        if f.exists():
+            f.unlink()
 
 
 def fetch_incremental(url: str, limit: int = 0, use_checkpoint: bool = True):
